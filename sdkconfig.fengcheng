@@ -1,0 +1,15 @@
+# Local build defaults for the Fengcheng-AI board (seller-modified xiaozhi).
+# sdkconfig itself is git-ignored, so this file is the source of truth for the
+# build settings. Load it last in the defaults chain:
+#   SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32s3;sdkconfig.fengcheng"
+# ESP-IDF >= 5.4 is required (upstream main asks for 6.0.1, see main/idf_component.yml).
+CONFIG_BOARD_TYPE_FENGCHENG_AI=y
+
+# 天气桌面的数字字体：默认只开了 montserrat_14，大号时间与数值需要这两档。
+# 内置字体直接编进固件，不占 assets 分区，也不需要重新生成资源。
+CONFIG_LV_FONT_MONTSERRAT_20=y
+CONFIG_LV_FONT_MONTSERRAT_48=y
+
+# Chinese UI: zh-CN locale assets and Simplified Chinese strings.
+CONFIG_LANGUAGE_ZH_CN=y
+# CONFIG_LANGUAGE_EN_US is not set

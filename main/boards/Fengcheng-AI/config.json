@@ -1,0 +1,11 @@
+{
+    "manufacturer": "fengcheng",
+    "type": "fengcheng-ai",
+    "target": "esp32s3",
+    "builds": [
+        {
+            "name": "fengcheng-ai",
+            "sdkconfig_append": []
+        }
+    ]
+}
