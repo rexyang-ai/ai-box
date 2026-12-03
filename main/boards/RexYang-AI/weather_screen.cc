@@ -1,9 +1,11 @@
 #include "weather_screen.h"
 
 #include <esp_log.h>
+#include <esp_pm.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,11 +15,13 @@
 #include <string>
 
 #include "application.h"
+#include "backlight.h"
 #include "board.h"
 #include "config.h"
 #include "device_state.h"
 #include "display/display.h"
 #include "display/lvgl_display/lvgl_theme.h"
+#include "settings.h"
 
 #define TAG "Weather"
 
@@ -274,7 +278,82 @@ void WeatherScreen::Start(Display* display) {
     }
 
     xTaskCreate(FetchTaskTrampoline, "weather", 8192, this, 3, nullptr);
-    ESP_LOGI(TAG, "weather desktop started, city=%s", WEATHER_CITY_QUERY);
+    ESP_LOGI(TAG, "weather desktop started (city auto-located when config is empty)");
+}
+
+void WeatherScreen::SetDesktopEnabled(bool enabled) {
+    // 只记开关，真正的显隐/省电在 Tick 里统一切换（LVGL 任务）。
+    desktop_enabled_.store(enabled);
+    ESP_LOGI(TAG, "clock desktop %s", enabled ? "enabled" : "disabled");
+}
+
+void WeatherScreen::OnChatStartRequested() {
+    if (display_ == nullptr) {
+        return;
+    }
+    DisplayLockGuard lock(display_);
+    if (!lock || !visible_) {
+        return;
+    }
+    // 80MHz 下开音频通道容易爆音，先把全速和聊天层恢复回来。
+    lv_obj_add_flag(root_, LV_OBJ_FLAG_HIDDEN);
+    visible_ = false;
+    SetChatLayerHidden(false);
+    ApplyPowerProfile(false);
+}
+
+void WeatherScreen::ApplyPowerProfile(bool clock_desktop) {
+    // 背光：桌面压到 35%，回聊天界面恢复用户设定值（不写 NVS）。
+    if (auto* backlight = Board::GetInstance().GetBacklight(); backlight != nullptr) {
+        if (clock_desktop) {
+            backlight->SetBrightness(CLOCK_MODE_BRIGHTNESS);
+        } else {
+            backlight->RestoreBrightness();
+        }
+    }
+#ifdef CONFIG_PM_ENABLE
+    esp_pm_config_t pm = {
+        .max_freq_mhz = clock_desktop ? CLOCK_MODE_CPU_MHZ : CHAT_MODE_CPU_MHZ,
+        .min_freq_mhz = CLOCK_MODE_CPU_MHZ,
+        .light_sleep_enable = false,  // 轻睡会打断 Wi-Fi 和音频，只做调频
+    };
+    esp_err_t err = esp_pm_configure(&pm);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_pm_configure failed: %s", esp_err_to_name(err));
+    }
+#endif
+    ESP_LOGI(TAG, "power profile -> %s", clock_desktop ? "clock (dim, 80MHz)" : "chat (full)");
+}
+
+void WeatherScreen::SetChatLayerHidden(bool hidden) {
+    lv_obj_t* screen = lv_screen_active();
+    if (screen == nullptr) {
+        return;
+    }
+    if (hidden) {
+        chat_hidden_objs_.clear();
+        const uint32_t count = lv_obj_get_child_count(screen);
+        for (uint32_t i = 0; i < count; ++i) {
+            lv_obj_t* child = lv_obj_get_child(screen, i);
+            if (child == nullptr || child == root_) {
+                continue;
+            }
+            // 本来就隐藏的（比如收起的菜单）不记，否则恢复时会把它误亮出来。
+            if (lv_obj_has_flag(child, LV_OBJ_FLAG_HIDDEN)) {
+                continue;
+            }
+            lv_obj_add_flag(child, LV_OBJ_FLAG_HIDDEN);
+            chat_hidden_objs_.push_back(child);
+        }
+        ESP_LOGI(TAG, "chat layer hidden (%u objects)", (unsigned)chat_hidden_objs_.size());
+    } else {
+        for (lv_obj_t* obj : chat_hidden_objs_) {
+            if (obj != nullptr && lv_obj_is_valid(obj)) {
+                lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+        chat_hidden_objs_.clear();
+    }
 }
 
 // ---------------- LVGL 侧 ----------------
@@ -304,17 +383,30 @@ void WeatherScreen::Tick() {
     if (data_dirty_.exchange(false)) {
         RefreshWeatherLabels();
     }
+    if (city_dirty_.exchange(false) && city_label_ != nullptr) {
+        std::string city;
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            city = city_name_;
+        }
+        lv_label_set_text(city_label_, city.c_str());
+    }
     RefreshClock();
 
-    // idle 才当桌面用；配网/连接/对话时让出屏幕给原来的聊天界面。
-    bool want_show = (Application::GetInstance().GetDeviceState() == kDeviceStateIdle);
+    // 时钟模式且 idle 才当桌面用；对话、配网、连接时让出屏幕给聊天界面。
+    bool want_show = desktop_enabled_.load() &&
+                     Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
     if (want_show != visible_) {
         if (want_show) {
             lv_obj_remove_flag(root_, LV_OBJ_FLAG_HIDDEN);
+            SetChatLayerHidden(true);
+            ApplyPowerProfile(true);
             RefreshClock();
             RefreshWeatherLabels();
         } else {
             lv_obj_add_flag(root_, LV_OBJ_FLAG_HIDDEN);
+            SetChatLayerHidden(false);
+            ApplyPowerProfile(false);
         }
         visible_ = want_show;
     }
@@ -406,7 +498,14 @@ void WeatherScreen::CreateUi() {
 
     /* 第一行：城市 + 电池 */
     city_label_ = make_label(root_, text_font, lv_color_hex(COL_CITY));
-    lv_label_set_text(city_label_, WEATHER_CITY_NAME);
+    {
+        std::string city;
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            city = city_name_;
+        }
+        lv_label_set_text(city_label_, city.c_str());
+    }
     lv_obj_set_pos(city_label_, 10, 0);
 
     lv_color_t green = lv_color_hex(COL_ACCENT);
@@ -766,6 +865,71 @@ void WeatherScreen::OnBatteryDraw(lv_event_t* e) {
 
 // ---------------- 天气抓取 ----------------
 
+namespace {
+
+// 城市名要拼进 wttr.in 的 URL 路径，空格等字符必须百分号编码。
+std::string UrlEncode(const std::string& text) {
+    static const char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(text.size() * 3);
+    for (unsigned char c : text) {
+        if (isalnum(c) != 0 || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[c >> 4]);
+            out.push_back(kHex[c & 0x0F]);
+        }
+    }
+    return out;
+}
+
+std::string Trim(const std::string& text) {
+    size_t begin = 0;
+    size_t end = text.size();
+    while (begin < end && isspace(static_cast<unsigned char>(text[begin])) != 0) {
+        ++begin;
+    }
+    while (end > begin && isspace(static_cast<unsigned char>(text[end - 1])) != 0) {
+        --end;
+    }
+    return text.substr(begin, end - begin);
+}
+
+// 英文城市名 -> 中文显示名；表里没有就原样显示（不额外联网翻译）。
+std::string ChineseCityName(const std::string& en) {
+    struct Entry {
+        const char* en;
+        const char* zh;
+    };
+    static const Entry kCities[] = {
+        {"Beijing", "北京"},       {"Shanghai", "上海"},     {"Guangzhou", "广州"},
+        {"Shenzhen", "深圳"},      {"Chengdu", "成都"},       {"Chongqing", "重庆"},
+        {"Tianjin", "天津"},       {"Hangzhou", "杭州"},      {"Nanjing", "南京"},
+        {"Wuhan", "武汉"},         {"Xi'an", "西安"},         {"Xian", "西安"},
+        {"Suzhou", "苏州"},        {"Changsha", "长沙"},      {"Zhengzhou", "郑州"},
+        {"Qingdao", "青岛"},       {"Dalian", "大连"},        {"Xiamen", "厦门"},
+        {"Fuzhou", "福州"},        {"Kunming", "昆明"},       {"Guiyang", "贵阳"},
+        {"Nanning", "南宁"},       {"Hefei", "合肥"},         {"Jinan", "济南"},
+        {"Shenyang", "沈阳"},      {"Harbin", "哈尔滨"},       {"Changchun", "长春"},
+        {"Shijiazhuang", "石家庄"}, {"Taiyuan", "太原"},       {"Nanchang", "南昌"},
+        {"Haikou", "海口"},        {"Sanya", "三亚"},         {"Lanzhou", "兰州"},
+        {"Xining", "西宁"},        {"Yinchuan", "银川"},       {"Urumqi", "乌鲁木齐"},
+        {"Lhasa", "拉萨"},         {"Hohhot", "呼和浩特"},     {"Ningbo", "宁波"},
+        {"Wenzhou", "温州"},       {"Dongguan", "东莞"},       {"Foshan", "佛山"},
+        {"Wuxi", "无锡"},          {"Zhuhai", "珠海"},        {"Hong Kong", "香港"},
+        {"Macau", "澳门"},         {"Taipei", "台北"},
+    };
+    for (const auto& entry : kCities) {
+        if (en == entry.en) {
+            return entry.zh;
+        }
+    }
+    return en;
+}
+
+}  // namespace
+
 void WeatherScreen::FetchTaskTrampoline(void* arg) {
     auto* self = static_cast<WeatherScreen*>(arg);
     if (self != nullptr) {
@@ -778,6 +942,11 @@ void WeatherScreen::FetchLoop() {
     // 等 Wi-Fi 起来再开始，避免开机几次无谓的失败重试。
     vTaskDelay(pdMS_TO_TICKS(6000));
     while (true) {
+        // 定位一次就够；失败（比如 Wi-Fi 还没起来）下一轮再试，
+        // 期间 wttr.in 按出口 IP 自己定位，不影响出数据。
+        if (!city_resolved_.load()) {
+            ResolveCity();
+        }
         bool ok = FetchOnce();
         int wait_ms = WEATHER_REFRESH_MS;
         if (!ok) {
@@ -848,30 +1017,6 @@ std::string JsonStringValue(const std::string& json, const char* key) {
     return json.substr(pos, end - pos);
 }
 
-// 中文天气描述（"多云"/"晴转小雨"…）归类图标。
-int ChineseIconKind(const std::string& text) {
-    if (text.find("雷") != std::string::npos) {
-        return kIconThunder;
-    }
-    if (text.find("雪") != std::string::npos) {
-        return kIconSnow;
-    }
-    if (text.find("雨") != std::string::npos) {
-        return kIconRain;
-    }
-    if (text.find("雾") != std::string::npos || text.find("霾") != std::string::npos ||
-        text.find("沙") != std::string::npos || text.find("尘") != std::string::npos) {
-        return kIconFog;
-    }
-    if (text.find("阴") != std::string::npos) {
-        return kIconCloudy;
-    }
-    if (text.find("云") != std::string::npos) {
-        return kIconPartly;
-    }
-    return kIconSunny;
-}
-
 }  // namespace
 
 bool WeatherScreen::FetchOnce() {
@@ -897,8 +1042,28 @@ bool WeatherScreen::FetchOnce() {
 }
 
 bool WeatherScreen::FetchWttr(WeatherData* out) {
+    return FetchFrom(WEATHER_API_URL, out);
+}
+
+bool WeatherScreen::FetchBackup(WeatherData* out) {
+    return FetchFrom(WEATHER_BACKUP_URL, out);
+}
+
+bool WeatherScreen::FetchFrom(const char* base_url, WeatherData* out) {
+    std::string city;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        city = city_query_;
+    }
+    // 已经定位到城市就查该城市；否则路径留空，让 wttr.in 按出口 IP 自己定位。
+    std::string url = base_url;
+    if (!city.empty()) {
+        url += UrlEncode(city);
+    }
+    url += WEATHER_FORMAT;
+
     std::string body;
-    if (!HttpGetText(WEATHER_API_URL, &body)) {
+    if (!HttpGetText(url.c_str(), &body)) {
         return false;
     }
 
@@ -925,26 +1090,72 @@ bool WeatherScreen::FetchWttr(WeatherData* out) {
     return true;
 }
 
-bool WeatherScreen::FetchBackup(WeatherData* out) {
-    std::string body;
-    if (!HttpGetText(WEATHER_BACKUP_URL, &body)) {
-        return false;
+void WeatherScreen::ResolveCity() {
+    std::string query = WEATHER_CITY_QUERY;
+    std::string name = WEATHER_CITY_NAME;
+
+    // 1) 配置里写死了城市就认它，不走网络。
+    if (query.empty()) {
+        // 2) 本地缓存：同一出口 IP 一周内不重复定位。
+        Settings settings("weather", true);
+        const std::string cached_en = settings.GetString("city_en");
+        const std::string cached_zh = settings.GetString("city_zh");
+        const int64_t cached_ts = settings.GetInt("city_ts", 0);
+        const int64_t now = (int64_t)time(nullptr);
+        const bool cache_fresh =
+            !cached_en.empty() && now > cached_ts &&
+            now - cached_ts < (int64_t)WEATHER_GEO_REFRESH_DAYS * 86400;
+
+        if (cache_fresh) {
+            query = cached_en;
+            name = cached_zh.empty() ? ChineseCityName(cached_en) : cached_zh;
+            ESP_LOGI(TAG, "city from cache: %s", query.c_str());
+        } else {
+            std::string body;
+            // 3) wttr.in 按出口 IP 定位，返回 "Chengdu, Sichuan, CN"。
+            if (HttpGetText(WEATHER_GEO_URL, &body)) {
+                std::string city = Trim(body.substr(0, body.find(',')));
+                if (!city.empty() && city != "Unknown") {
+                    query = city;
+                    ESP_LOGI(TAG, "city from wttr geo: %s", city.c_str());
+                }
+            }
+            // 4) 兼底：ip-api（lang=en 时才有 city 字段）。
+            if (query.empty() && HttpGetText(WEATHER_GEO_IP_URL, &body)) {
+                std::string city = Trim(JsonStringValue(body, "city"));
+                if (!city.empty()) {
+                    query = city;
+                    ESP_LOGI(TAG, "city from ip-api: %s", city.c_str());
+                }
+            }
+            if (query.empty()) {
+                // 两个源都挂了：有旧缓存先用着，下次再定位。
+                query = cached_en;
+                name = cached_zh.empty() ? ChineseCityName(query) : cached_zh;
+            } else {
+                name = ChineseCityName(query);
+                settings.SetString("city_en", query);
+                settings.SetString("city_zh", name);
+                settings.SetInt("city_ts", (int32_t)now);
+            }
+        }
+    }
+    if (!query.empty() && name.empty()) {
+        // 配置了城市但没配显示名。
+        name = ChineseCityName(query);
+    }
+    if (query.empty()) {
+        // 完全不知道在哪（开机没网等），屏幕上先占位，抓取任务继续每轮重试。
+        name = "定位中...";
+        ESP_LOGW(TAG, "city unresolved, retry later");
     }
 
-    // 形如 {"data":{"shidu":"71%","wendu":"14","forecast":[{"type":"多云",...}]}}
-    std::string wendu = JsonStringValue(body, "wendu");
-    std::string shidu = JsonStringValue(body, "shidu");
-    std::string type = JsonStringValue(body, "type");
-    if (wendu.empty() || type.empty()) {
-        ESP_LOGW(TAG, "backup unexpected response (%u bytes)", (unsigned)body.size());
-        return false;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        city_query_ = query;
+        city_name_ = name;
     }
-
-    out->valid = true;
-    out->desc = type;
-    out->icon_kind = ChineseIconKind(type);
-    out->temp_c = atoi(wendu.c_str());
-    out->humidity = atoi(shidu.c_str());
-    return true;
+    city_resolved_.store(!query.empty());
+    city_dirty_.store(true);
 }
 

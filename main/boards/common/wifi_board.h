@@ -15,6 +15,12 @@ protected:
     virtual std::string GetBoardJson() override;
 
     /**
+     * Brand string used for the config AP SSID ("<prefix>-<MAC4><MAC5>") and the
+     * DHCP hostname. Boards with their own branding override this.
+     */
+    virtual const char* GetSsidPrefix() const { return "Xiaozhi"; }
+
+    /**
      * Handle network event (called from WiFi manager callbacks)
      * @param event The network event type
      * @param data Additional data (e.g., SSID for Connecting/Connected events)

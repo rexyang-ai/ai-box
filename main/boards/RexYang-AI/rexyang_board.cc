@@ -10,14 +10,16 @@
 #include "button.h"
 #include "config.h"
 #include "display/lcd_display.h"
-#include "fengcheng_audio_codec.h"
-#include "fengcheng_power_manager.h"
+#include "rexyang_audio_codec.h"
+#include "rexyang_power_manager.h"
+#include "system_menu.h"
+#include "system_mode.h"
 #include "weather_screen.h"
 #include "wifi_board.h"
 
-#define TAG "Fengcheng"
+#define TAG "RexYang"
 
-// Fengcheng-AI：卖家在官方 xiaozhi-esp32 上魔改的板型。
+// RexYang-AI：在官方 xiaozhi-esp32 上为这块魔改板做的移植。
 // 逆向依据（原厂 v1.6.6 固件的 ESP_ERROR_CHECK 字符串 + IROM 全量反汇编）：
 //   spi_bus_initialize(SPI3_HOST, &buscfg, SPI_DMA_CH_AUTO)
 //   esp_lcd_new_panel_io_spi(SPI3_HOST, &io_config, &panel_io_)
@@ -26,13 +28,13 @@
 //   "Simplex channels created"  -> 与 NoAudioCodecSimplex 完全一致
 //   背光由 PwmBacklight(GPIO11, false) 驱动（LEDC 25kHz），不再自己管引脚
 // 硬件：ESP32-S3-N16R8 + ST7789 240x240 + NS4168 模拟功放（无 ES8311）
-class FengchengBoard : public WifiBoard {
+class RexYangBoard : public WifiBoard {
 private:
     Button boot_button_;
     Button volume_up_button_;
     Button volume_down_button_;
     LcdDisplay* display_ = nullptr;
-    FengchengPowerManager power_manager_{BATTERY_LEVEL_PIN};
+    RexYangPowerManager power_manager_{BATTERY_LEVEL_PIN};
     int last_battery_level_ = -1;
     bool last_charging_ = false;
 
@@ -97,21 +99,34 @@ private:
 
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
+            // 菜单开着时，短按 BOOT = 确认选择。
+            auto& menu = SystemMenu::GetInstance();
+            if (menu.IsOpen()) {
+                menu.Confirm();
+                return;
+            }
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting ||
                 app.GetDeviceState() == kDeviceStateWifiConfiguring) {
                 EnterWifiConfigMode();
                 return;
             }
+            // 时钟桌面上要先让出屏幕、恢复全速，再开音频通道（避免 80MHz 下爆音）。
+            WeatherScreen::GetInstance().OnChatStartRequested();
             app.ToggleChatState();
         });
 
         boot_button_.OnLongPress([this]() {
-            // TODO: 长按进入主菜单（AI 聊天 / 天气时钟 / 网络电台）
-            ESP_LOGI(TAG, "boot long press (menu placeholder)");
+            // 长按 BOOT 弹模式菜单：音量键选，短按确认，12 秒自动关。
+            SystemMenu::GetInstance().Toggle();
         });
 
         volume_up_button_.OnClick([this]() {
+            auto& menu = SystemMenu::GetInstance();
+            if (menu.IsOpen()) {
+                menu.Move(-1);
+                return;
+            }
             auto codec = GetAudioCodec();
             auto volume = codec->output_volume() + 10;
             if (volume > 100) {
@@ -122,6 +137,11 @@ private:
         });
 
         volume_down_button_.OnClick([this]() {
+            auto& menu = SystemMenu::GetInstance();
+            if (menu.IsOpen()) {
+                menu.Move(1);
+                return;
+            }
             auto codec = GetAudioCodec();
             auto volume = codec->output_volume() - 10;
             if (volume < 0) {
@@ -132,8 +152,12 @@ private:
         });
     }
 
+protected:
+    // 配网热点与 DHCP 主机名都带这个前缀（RexYang-XXXX）。
+    const char* GetSsidPrefix() const override { return "RexYang"; }
+
 public:
-    FengchengBoard()
+    RexYangBoard()
         : boot_button_(BOOT_BUTTON_GPIO),
           volume_up_button_(VOLUME_UP_BUTTON_GPIO),
           volume_down_button_(VOLUME_DOWN_BUTTON_GPIO) {
@@ -143,8 +167,11 @@ public:
             GetBacklight()->RestoreBrightness();
         }
         InitializeLcdDisplay();
-        // 天气时钟桌面：盖在聊天界面之上，只在 idle 时显示。
+        // 天气时钟桌面：盖在聊天界面之上，只在时钟模式且 idle 时显示（含省电切换）。
         WeatherScreen::GetInstance().Start(display_);
+        SystemMenu::GetInstance().Init(display_);
+        // 恢复上次选的模式（对话 / 时钟桌面）。
+        SystemModeManager::GetInstance().Init();
         InitializeButtons();
     }
 
@@ -160,7 +187,7 @@ public:
     virtual AudioCodec* GetAudioCodec() override {
         // 与卖家 AIVoxAudioCodec 相同的结构：扬声器 I2S0 + 麦克风 I2S1，均 32bit 单声道。
         // Read() 按原厂 >>14 转换（上游默认 >>12 会把麦克风推爆）。
-        static FengchengAudioCodec audio_codec(
+        static RexYangAudioCodec audio_codec(
             AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
             AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT,
             AUDIO_I2S_GPIO_MIC_SCK, AUDIO_I2S_GPIO_MIC_WS, AUDIO_I2S_GPIO_DIN);
@@ -193,4 +220,4 @@ public:
     }
 };
 
-DECLARE_BOARD(FengchengBoard);
+DECLARE_BOARD(RexYangBoard);

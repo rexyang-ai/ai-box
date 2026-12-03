@@ -1,5 +1,5 @@
-#ifndef _FENGCHENG_AUDIO_CODEC_H
-#define _FENGCHENG_AUDIO_CODEC_H
+#ifndef _REXYANG_AUDIO_CODEC_H
+#define _REXYANG_AUDIO_CODEC_H
 
 #include <driver/i2s_std.h>
 
@@ -14,9 +14,9 @@
 //   ...                 ; 夹到 [-0x7FFF, 0x7FFF] 后 s16i 写回
 // 上游 NoAudioCodec 用的是 >>12（多放大 4 倍），正常人声会被推到削顶，
 // 服务端收到的是方波，STT 无法识别，所以这里按原厂的 >>14 走。
-class FengchengAudioCodec : public NoAudioCodecSimplex {
+class RexYangAudioCodec : public NoAudioCodecSimplex {
 public:
-    FengchengAudioCodec(int input_sample_rate, int output_sample_rate, gpio_num_t spk_bclk,
+    RexYangAudioCodec(int input_sample_rate, int output_sample_rate, gpio_num_t spk_bclk,
                         gpio_num_t spk_ws, gpio_num_t spk_dout, gpio_num_t mic_sck,
                         gpio_num_t mic_ws, gpio_num_t mic_din)
         : NoAudioCodecSimplex(input_sample_rate, output_sample_rate, spk_bclk, spk_ws, spk_dout,
@@ -45,4 +45,4 @@ protected:
     }
 };
 
-#endif  // _FENGCHENG_AUDIO_CODEC_H
+#endif  // _REXYANG_AUDIO_CODEC_H

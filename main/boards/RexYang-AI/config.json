@@ -1,10 +1,10 @@
 {
-    "manufacturer": "fengcheng",
-    "type": "fengcheng-ai",
+    "manufacturer": "rexyang",
+    "type": "rexyang-ai",
     "target": "esp32s3",
     "builds": [
         {
-            "name": "fengcheng-ai",
+            "name": "rexyang-ai",
             "sdkconfig_append": []
         }
     ]

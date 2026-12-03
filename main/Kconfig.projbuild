@@ -442,8 +442,8 @@ choice BOARD_TYPE
     config BOARD_TYPE_AI_VOX3
         bool "NullLab AI Vox V3"
         depends on IDF_TARGET_ESP32S3
-    config BOARD_TYPE_FENGCHENG_AI
-        bool "Fengcheng AI (ESP32-S3 240x240 clock)"
+    config BOARD_TYPE_REXYANG_AI
+        bool "RexYang AI (ESP32-S3 240x240 clock)"
         depends on IDF_TARGET_ESP32S3
     config BOARD_TYPE_OTTO_ROBOT
         bool "Otto Robot"

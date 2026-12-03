@@ -1,7 +1,7 @@
 ﻿#pragma once
 #include <driver/gpio.h>
 
-// Fengcheng-AI 板级配置
+// RexYang-AI 板级配置
 // 依据：原厂固件 AppFwBoard 的 ESP_ERROR_CHECK 字符串 + 启动日志 + IROM 反汇编
 //   spi_bus_initialize(SPI3_HOST, &buscfg, ...)  -> LCD 挂 SPI3
 //   esp_lcd_new_panel_st7789(...)                -> 驱动 IC = ST7789 240x240
@@ -79,10 +79,13 @@
 #define CHARGE_STATUS_PIN GPIO_NUM_41
 
 // ---------- 天气桌面 ----------
-// wttr.in 的自动定位依赖出口 IP（本机出口在海外，定位不准），必须显式给城市。
-// URL 里用拼音，屏上显示用中文；换城市只改这两处。
-#define WEATHER_CITY_QUERY "Chengdu"
-#define WEATHER_CITY_NAME "成都"
+// 城市：留空 = 按出口 IP 自动定位（用 wttr.in 的 %l，返回 "Chengdu, Sichuan, CN"），
+// 结果写进 NVS，之后每 WEATHER_GEO_REFRESH_DAYS 天才重新定一次。
+// 想固定城市就填上英文/拼音（如 "Chengdu"），中文名也一并写上。
+#define WEATHER_CITY_QUERY ""
+#define WEATHER_CITY_NAME ""
+// 定位缓存有效期（天）。换了网络/搬家时把设备时间往前调或清 NVS 即可重定位。
+#define WEATHER_GEO_REFRESH_DAYS 7
 // wttr.in 建议不要刷太勤，15 分钟一次足够。
 #define WEATHER_REFRESH_MS (15 * 60 * 1000)
 // 失败后重试间隔
@@ -90,7 +93,19 @@
 // wttr.in 在本机网络下 HTTPS 握手会被中间设备打断（实测 fatal alert -0x7280 与
 // recv failed -0x004C 交替出现），明文 HTTP 稳定返回 200，所以固定走 http。
 // format 只取"天气状况|温度|湿度"，响应十几字节，省内存也省流量。
-#define WEATHER_API_URL "http://wttr.in/" WEATHER_CITY_QUERY "?format=%C|%t|%h"
-// wttr.in 经常整站 500（后端数据源抽风），备用走天行/sojson 的免费城市接口。
-// 返回体自带中文 "wendu"/"shidu"/forecast[0].type，解析不需要 JSON 库。
-#define WEATHER_BACKUP_URL "http://t.weather.sojson.com/api/weather/city/101270101"
+#define WEATHER_API_URL "http://wttr.in/"
+// wttr.in 经常整站 500，备用换成它的 CN 子域（同一个服务、不同入口，实测可用），
+// 这样备用源也能跟自动定位得到的城市走，不再写死某个城市的 id。
+#define WEATHER_BACKUP_URL "http://cn.wttr.in/"
+#define WEATHER_FORMAT "?format=%C|%t|%h"
+// 城市定位：先用 wttr.in 的 %l（直连出口 IP），失败再退到 ip-api。
+#define WEATHER_GEO_URL "http://wttr.in/?format=%l"
+#define WEATHER_GEO_IP_URL "http://ip-api.com/json/?fields=status,city&lang=en"
+
+// ---------- 模式 / 省电 ----------
+// 两种模式：对话（默认）与时钟桌面。时钟桌面可见时把整机功耗压下来：
+//   背光 35%（对话模式恢复用户设定值）、CPU 上限 80MHz、隐藏聊天层（少刷屏）。
+// 需要 CONFIG_PM_ENABLE=y 才能运行时改主频，否则只做背光和隐藏。
+#define CLOCK_MODE_BRIGHTNESS 35
+#define CLOCK_MODE_CPU_MHZ 80
+#define CHAT_MODE_CPU_MHZ 240

@@ -1,5 +1,5 @@
-#ifndef _FENGCHENG_POWER_MANAGER_H
-#define _FENGCHENG_POWER_MANAGER_H
+#ifndef _REXYANG_POWER_MANAGER_H
+#define _REXYANG_POWER_MANAGER_H
 
 #include <driver/gpio.h>
 #include <esp_adc/adc_oneshot.h>
@@ -11,11 +11,11 @@
 // 电池分压脚是开机用 ADC1 逐个候选脚扫出来的：GPIO10 读到 ~2314（≈1.75V），
 // 其余 GPIO3/6/7/8/9 都是 ~120mV 的浮空噪声。
 // 百分比标定沿用原厂立即数 2048..2330（12bit、12dB）。
-class FengchengPowerManager {
+class RexYangPowerManager {
 public:
-    explicit FengchengPowerManager(gpio_num_t adc_pin) : adc_pin_(adc_pin) { InitializeAdc(); }
+    explicit RexYangPowerManager(gpio_num_t adc_pin) : adc_pin_(adc_pin) { InitializeAdc(); }
 
-    ~FengchengPowerManager() {
+    ~RexYangPowerManager() {
         if (adc_handle_ != nullptr) {
             adc_oneshot_del_unit(adc_handle_);
             adc_handle_ = nullptr;
@@ -109,4 +109,4 @@ private:
     int last_level_ = -1;
 };
 
-#endif  // _FENGCHENG_POWER_MANAGER_H
+#endif  // _REXYANG_POWER_MANAGER_H
