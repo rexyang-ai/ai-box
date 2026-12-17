@@ -86,8 +86,8 @@
 #define WEATHER_CITY_NAME ""
 // 定位缓存有效期（天）。换了网络/搬家时把设备时间往前调或清 NVS 即可重定位。
 #define WEATHER_GEO_REFRESH_DAYS 7
-// wttr.in 建议不要刷太勤，15 分钟一次足够。
-#define WEATHER_REFRESH_MS (15 * 60 * 1000)
+// 省电：天气 4 小时一次就够（原先 15 分钟）。失败仍按 1 分钟退避重试。
+#define WEATHER_REFRESH_MS (4 * 60 * 60 * 1000)
 // 失败后重试间隔
 #define WEATHER_RETRY_MS (60 * 1000)
 // wttr.in 在本机网络下 HTTPS 握手会被中间设备打断（实测 fatal alert -0x7280 与

@@ -36,12 +36,16 @@ private:
     void RestartIdleTimer();
 
     static void OnIdleTimer(lv_timer_t* timer);
+    static void OnOverlayDraw(lv_event_t* e);
+    static void OnChatIconDraw(lv_event_t* e);
+    static void OnClockIconDraw(lv_event_t* e);
 
     Display* display_ = nullptr;
     lv_obj_t* overlay_ = nullptr;
     lv_obj_t* row_[2] = {nullptr, nullptr};
+    lv_obj_t* icon_[2] = {nullptr, nullptr};
     lv_obj_t* title_label_[2] = {nullptr, nullptr};
-    lv_obj_t* hint_label_[2] = {nullptr, nullptr};
+    lv_obj_t* mark_[2] = {nullptr, nullptr};
     lv_timer_t* idle_timer_ = nullptr;
     int idle_left_ = 0;
     int selected_ = 1;

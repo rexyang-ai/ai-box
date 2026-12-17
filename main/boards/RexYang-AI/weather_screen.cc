@@ -25,13 +25,19 @@
 
 #define TAG "Weather"
 
+// 自绘粗体数字字体（Arial Bold 生成，只包含 0-9 : - 空格 / 数值用的 ° C %），
+// 定义在 font_time52.c / font_value24.c（同一目录，CMake GLOB 自动编入）
+extern lv_font_t rexyang_time52;
+extern lv_font_t rexyang_time64;
+extern lv_font_t rexyang_value24;
+
 namespace {
 
 constexpr float kPi = 3.14159265f;
 
-// 深色点阵桌面配色
-#define COL_BG 0x05090B
-#define COL_GRID 0x0E1E17
+// 纯黑桌面配色
+#define COL_BG 0x000000
+#define COL_LINE 0x244A3A
 #define COL_CITY 0x8CF0BC
 #define COL_TEXT 0xE8F4EE
 #define COL_DIM 0x6D8479
@@ -123,7 +129,7 @@ void DrawCloud(lv_layer_t* layer, int cx, int cy, int width, lv_color_t color) {
 
 void DrawWeatherGlyph(lv_layer_t* layer, int cx, int cy, int radius, int kind) {
     const int cloud_w = radius * 11 / 8;
-    const int line_w = radius >= 24 ? 2 : 1;
+    const int line_w = radius >= 16 ? 2 : 1;
     const int drop_len = radius / 3;
     switch (kind) {
         case kIconSunny:
@@ -192,7 +198,7 @@ WeatherDescInfo LookupDescription(const std::string& raw) {
     auto has = [&s](const char* key) { return s.find(key) != std::string::npos; };
 
     if (has("thunder")) {
-        return {"雷阵雨", kIconThunder};
+        return {"雷雨", kIconThunder};
     }
     if (has("snow") || has("blizzard") || has("ice") || has("sleet")) {
         return {"雪", kIconSnow};
@@ -302,15 +308,34 @@ void WeatherScreen::OnChatStartRequested() {
     ApplyPowerProfile(false);
 }
 
+void WeatherScreen::ShowHint(const std::string& text) {
+    if (display_ == nullptr) {
+        return;
+    }
+    DisplayLockGuard lock(display_);
+    if (!lock || !visible_ || date_label_ == nullptr) {
+        return;
+    }
+    // 占用日期那一行两秒，到期由 Tick 换回日期
+    lv_label_set_text(date_label_, text.c_str());
+    lv_obj_set_style_text_color(date_label_, lv_color_hex(COL_TEXT), 0);
+    hint_until_ = lv_tick_get() + 2000;
+}
+
 void WeatherScreen::ApplyPowerProfile(bool clock_desktop) {
     // 背光：桌面压到 35%，回聊天界面恢复用户设定值（不写 NVS）。
     if (auto* backlight = Board::GetInstance().GetBacklight(); backlight != nullptr) {
         if (clock_desktop) {
             backlight->SetBrightness(CLOCK_MODE_BRIGHTNESS);
+            applied_brightness_ = CLOCK_MODE_BRIGHTNESS;
         } else {
             backlight->RestoreBrightness();
+            applied_brightness_ = -1;
         }
     }
+    // Wi-Fi 省电参数保持 xiaozhi 原来的管理方式（PERFORMANCE / NONE），
+    // 这里不再自行切换：时钟模式频繁重申 MIN_MODEM 会被路由器看成反复重协商，
+    // 而且会让语音对话开局时延时变大。
 #ifdef CONFIG_PM_ENABLE
     esp_pm_config_t pm = {
         .max_freq_mhz = clock_desktop ? CLOCK_MODE_CPU_MHZ : CHAT_MODE_CPU_MHZ,
@@ -323,6 +348,14 @@ void WeatherScreen::ApplyPowerProfile(bool clock_desktop) {
     }
 #endif
     ESP_LOGI(TAG, "power profile -> %s", clock_desktop ? "clock (dim, 80MHz)" : "chat (full)");
+}
+
+void WeatherScreen::RefreshPowerProfile() {
+    // 不碰 visible_，只按当前状态（桌面是否正显示）重新套一遍。
+    if (!started_) {
+        return;
+    }
+    ApplyPowerProfile(visible_);
 }
 
 void WeatherScreen::SetChatLayerHidden(bool hidden) {
@@ -383,15 +416,13 @@ void WeatherScreen::Tick() {
     if (data_dirty_.exchange(false)) {
         RefreshWeatherLabels();
     }
-    if (city_dirty_.exchange(false) && city_label_ != nullptr) {
-        std::string city;
-        {
-            std::lock_guard<std::mutex> lock(data_mutex_);
-            city = city_name_;
-        }
-        lv_label_set_text(city_label_, city.c_str());
+    if (city_dirty_.exchange(false)) {
+        UpdateCityLine();
     }
-    RefreshClock();
+    if (visible_) {
+        // 界面藏着的时候没必要每秒重算时钟。
+        RefreshClock();
+    }
 
     // 时钟模式且 idle 才当桌面用；对话、配网、连接时让出屏幕给聊天界面。
     bool want_show = desktop_enabled_.load() &&
@@ -410,6 +441,15 @@ void WeatherScreen::Tick() {
         }
         visible_ = want_show;
     }
+    // 临时提示到期后换回日期。
+    if (hint_until_ != 0 && (int32_t)(lv_tick_get() - hint_until_) >= 0) {
+        hint_until_ = 0;
+        if (date_label_ != nullptr) {
+            lv_obj_set_style_text_color(date_label_, lv_color_hex(COL_DIM), 0);
+        }
+        date_dirty_ = true;
+        RefreshClock();
+    }
     if (!visible_) {
         return;
     }
@@ -422,28 +462,32 @@ void WeatherScreen::Tick() {
         bool discharging = false;
         if (Board::GetInstance().GetBatteryLevel(level, charging, discharging) &&
             battery_label_ != nullptr) {
-            if (level < 0) {
-                level = 0;
+            // 只有"插着 USB 且读不到合理电量"（电池已被拔掉）才显示 USB；
+            // 有电池时正常显示百分比 + 充电闪电。
+            const int clamped = (level < 0 ? 0 : (level > 100 ? 100 : level));
+            const bool usb_only = charging && clamped <= 0;
+            const int shown = usb_only ? -2 : clamped;
+            if (shown == -2) {
+                if (strcmp(lv_label_get_text(battery_label_), "USB") != 0) {
+                    lv_label_set_text(battery_label_, "USB");
+                }
+            } else {
+                lv_label_set_text_fmt(battery_label_, "%d%%", shown);
             }
-            if (level > 100) {
-                level = 100;
+            if (shown != battery_level_) {
+                battery_level_ = shown;
+                lv_obj_invalidate(battery_body_);
             }
-            lv_label_set_text_fmt(battery_label_, "%d%%", level);
-            int fill_width = 20 * level / 100;
-            lv_obj_set_width(battery_fill_, fill_width > 1 ? fill_width : 1);
-            lv_obj_set_style_bg_color(battery_fill_,
-                                      lv_color_hex(level <= 20 ? 0xFF6B5B : COL_ACCENT), 0);
+            // 充电状态变了：边框/闪电跟着变（全部在 OnBatteryDraw 里画）
             if (charging != charging_) {
-                // 充电时边框转黄 + 电池里画闪电（见 OnBatteryDraw）。
                 charging_ = charging;
-                lv_obj_set_style_border_color(
-                    battery_body_, lv_color_hex(charging_ ? COL_SUN : COL_ACCENT), 0);
                 lv_obj_invalidate(battery_body_);
             }
         } else if (battery_label_ != nullptr) {
             // GetBatteryLevel 失败（理论上不会发生）时退成占位符。
             lv_label_set_text(battery_label_, "--%");
-            lv_obj_set_width(battery_fill_, 1);
+            battery_level_ = -1;
+            lv_obj_invalidate(battery_body_);
         }
     }
 }
@@ -496,144 +540,89 @@ void WeatherScreen::CreateUi() {
     lv_obj_remove_flag(root_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(root_, OnRootDraw, LV_EVENT_DRAW_MAIN, this);
 
-    /* 第一行：城市 + 电池 */
-    city_label_ = make_label(root_, text_font, lv_color_hex(COL_CITY));
-    {
-        std::string city;
-        {
-            std::lock_guard<std::mutex> lock(data_mutex_);
-            city = city_name_;
-        }
-        lv_label_set_text(city_label_, city.c_str());
-    }
-    lv_obj_set_pos(city_label_, 10, 0);
+    /* ---------- 上区：左 电量 / 中 城市 / 右 天气描述 ---------- */
+    battery_body_ = make_icon_box(root_, 14, 12, 24);
+    lv_obj_set_size(battery_body_, 24, 13);
+    lv_obj_add_event_cb(battery_body_, OnBatteryDraw, LV_EVENT_DRAW_MAIN, this);
 
-    lv_color_t green = lv_color_hex(COL_ACCENT);
-    battery_body_ = make_icon_box(root_, 58, 6, 22);
-    lv_obj_set_size(battery_body_, 22, 12);
-    lv_obj_set_style_radius(battery_body_, 3, 0);
-    lv_obj_set_style_border_width(battery_body_, 1, 0);
-    lv_obj_set_style_border_color(battery_body_, green, 0);
-    lv_obj_set_style_pad_all(battery_body_, 1, 0);
-    lv_obj_add_event_cb(battery_body_, OnBatteryDraw, LV_EVENT_DRAW_POST, this);
-
-    battery_fill_ = lv_obj_create(battery_body_);
-    lv_obj_set_size(battery_fill_, 1, 8);
-    lv_obj_set_pos(battery_fill_, 0, 0);
-    lv_obj_set_style_radius(battery_fill_, 2, 0);
-    lv_obj_set_style_border_width(battery_fill_, 0, 0);
-    lv_obj_set_style_bg_color(battery_fill_, green, 0);
-    lv_obj_set_style_bg_opa(battery_fill_, LV_OPA_COVER, 0);
-
-    battery_label_ = make_label(root_, &lv_font_montserrat_20, green);
+    // 百分比与电池图标共用垂直中心：用 OUT_RIGHT_MID 对齐，不靠手填 y
+    battery_label_ = make_label(root_, &lv_font_montserrat_14, lv_color_hex(COL_DIM));
     lv_label_set_text(battery_label_, "--%");
-    lv_obj_set_pos(battery_label_, 86, 0);
+    lv_obj_align_to(battery_label_, battery_body_, LV_ALIGN_OUT_RIGHT_MID, 3, 0);
 
-    /* 状态行 */
-    status_label_ = make_label(root_, text_font, lv_color_hex(COL_DIM));
-    lv_label_set_text(status_label_, "正在获取中...");
-    lv_obj_set_pos(status_label_, 10, 26);
+    // 城市：上区正中，最长 4 字，超长省略
+    city_label_ = make_label(root_, text_font, lv_color_hex(COL_CITY));
+    lv_obj_set_size(city_label_, 92, 27);
+    lv_label_set_long_mode(city_label_, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(city_label_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(city_label_, LV_ALIGN_TOP_MID, 0, 5);
+    UpdateCityLine();
 
-    /* 右上大天气图标 */
-    big_icon_ = make_icon_box(root_, 170, 4, 64);
+    // 天气描述：上区右侧右对齐（“烟霾”两个字 40px）
+    desc_label_ = make_label(root_, text_font, lv_color_hex(COL_CITY));
+    lv_obj_set_size(desc_label_, 60, 27);
+    lv_label_set_long_mode(desc_label_, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(desc_label_, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_align(desc_label_, LV_ALIGN_TOP_RIGHT, -12, 5);
+
+    /* ---------- 中区：上 天气图标（居中 34px）/ 中 HH:MM（64px）/ 下 日期 星期 ---------- */
+    big_icon_ = make_icon_box(root_, 0, 36, 34);
+    lv_obj_align(big_icon_, LV_ALIGN_TOP_MID, 0, 36);
     lv_obj_add_event_cb(big_icon_, OnBigIconDraw, LV_EVENT_DRAW_MAIN, this);
 
-    /* 右下角：原厂那个一直在飘的太空人 */
-    astronaut_ = make_icon_box(root_, 172, 172, 64);
-    lv_obj_add_event_cb(astronaut_, OnAstronautDraw, LV_EVENT_DRAW_MAIN, this);
-    // 尾巴上的喷气点不能撞到屏幕底边，且要压在其它文字之上
-    lv_obj_move_foreground(astronaut_);
+    // 64px 粗体等宽数字：HH:MM 共 164px，居中；只在分钟变化时重绘
+    time_label_ = make_label(root_, &rexyang_time64, lv_color_hex(COL_TEXT));
+    lv_label_set_text(time_label_, "--:--");
+    lv_obj_align(time_label_, LV_ALIGN_TOP_MID, 0, 76);
 
-    // 上下漂浮（y 172 <-> 179，来回往复，缓入缓出）
-    lv_anim_t bob;
-    lv_anim_init(&bob);
-    lv_anim_set_var(&bob, astronaut_);
-    lv_anim_set_values(&bob, 172, 179);
-    lv_anim_set_duration(&bob, 1800);
-    lv_anim_set_playback_duration(&bob, 1800);
-    lv_anim_set_repeat_count(&bob, LV_ANIM_REPEAT_INFINITE);
-    lv_anim_set_path_cb(&bob, lv_anim_path_ease_in_out);
-    lv_anim_set_exec_cb(&bob, [](void* var, int32_t value) {
-        lv_obj_set_y(static_cast<lv_obj_t*>(var), value);
-    });
-    lv_anim_start(&bob);
-
-    // 左右摆动（-12° <-> +12°，和漂浮错开节奏，看起来像在飞）
-    lv_anim_t tilt;
-    lv_anim_init(&tilt);
-    lv_anim_set_var(&tilt, this);
-    lv_anim_set_values(&tilt, -120, 120);
-    lv_anim_set_duration(&tilt, 2600);
-    lv_anim_set_playback_duration(&tilt, 2600);
-    lv_anim_set_repeat_count(&tilt, LV_ANIM_REPEAT_INFINITE);
-    lv_anim_set_path_cb(&tilt, lv_anim_path_ease_in_out);
-    lv_anim_set_exec_cb(&tilt, [](void* var, int32_t value) {
-        auto* self = static_cast<WeatherScreen*>(var);
-        self->astronaut_tilt_ = static_cast<int>(value);
-        if (self->astronaut_ != nullptr) {
-            lv_obj_invalidate(self->astronaut_);
-        }
-    });
-    lv_anim_start(&tilt);
-
-    /* 大号时间：HH MM + 小秒 */
-    hour_label_ = make_label(root_, &lv_font_montserrat_48, lv_color_hex(COL_TEXT));
-    lv_label_set_text(hour_label_, "--");
-    lv_obj_set_pos(hour_label_, 12, 62);
-
-    minute_label_ = make_label(root_, &lv_font_montserrat_48, lv_color_hex(COL_TEXT));
-    lv_label_set_text(minute_label_, "--");
-    lv_obj_set_pos(minute_label_, 86, 62);
-
-    second_label_ = make_label(root_, &lv_font_montserrat_20, lv_color_hex(COL_ACCENT));
-    lv_label_set_text(second_label_, "--");
-    lv_obj_set_pos(second_label_, 144, 68);
-
-    /* 日期 */
-    date_label_ = make_label(root_, text_font, lv_color_hex(COL_TEXT));
+    date_label_ = make_label(root_, text_font, lv_color_hex(COL_DIM));
     lv_label_set_text(date_label_, "--月--日 ---");
-    lv_obj_set_pos(date_label_, 12, 120);
+    lv_obj_align(date_label_, LV_ALIGN_TOP_MID, 0, 136);
 
-    /* 温度 / 湿度 */
-    temp_icon_ = make_icon_box(root_, 10, 150, 14);
+    /* ---------- 下区：上 温度条 / 下 湿度条 ---------- */
+    temp_icon_ = make_icon_box(root_, 18, 172, 18);
     lv_obj_add_event_cb(temp_icon_, OnThermometerDraw, LV_EVENT_DRAW_MAIN, this);
 
     temp_bar_ = lv_bar_create(root_);
-    lv_obj_set_size(temp_bar_, 104, 8);
-    lv_obj_set_pos(temp_bar_, 30, 153);
+    lv_obj_set_size(temp_bar_, 116, 6);
+    lv_obj_set_pos(temp_bar_, 42, 178);
     lv_bar_set_range(temp_bar_, 0, 40);
     lv_bar_set_value(temp_bar_, 0, LV_ANIM_OFF);
     lv_obj_remove_flag(temp_bar_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_radius(temp_bar_, LV_RADIUS_CIRCLE, LV_PART_MAIN);
     lv_obj_set_style_radius(temp_bar_, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(temp_bar_, lv_color_hex(0x14261E), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(temp_bar_, lv_color_hex(0x1A1A1A), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(temp_bar_, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(temp_bar_, lv_color_hex(COL_ACCENT), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(temp_bar_, lv_color_hex(0xFF7A5C), LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(temp_bar_, LV_OPA_COVER, LV_PART_INDICATOR);
 
-    temp_label_ = make_label(root_, &lv_font_montserrat_20, lv_color_hex(COL_TEXT));
+    temp_label_ = make_label(root_, &rexyang_value24, lv_color_hex(COL_TEXT));
+    lv_obj_set_width(temp_label_, 60);
+    lv_obj_set_style_text_align(temp_label_, LV_TEXT_ALIGN_RIGHT, 0);
     lv_label_set_text(temp_label_, "--°C");
-    lv_obj_set_pos(temp_label_, 140, 144);
+    lv_obj_align_to(temp_label_, temp_icon_, LV_ALIGN_LEFT_MID, 146, 0);
 
-    humi_icon_ = make_icon_box(root_, 10, 176, 14);
+    humi_icon_ = make_icon_box(root_, 18, 198, 18);
     lv_obj_add_event_cb(humi_icon_, OnDropletDraw, LV_EVENT_DRAW_MAIN, this);
 
     humi_bar_ = lv_bar_create(root_);
-    lv_obj_set_size(humi_bar_, 104, 8);
-    lv_obj_set_pos(humi_bar_, 30, 179);
+    lv_obj_set_size(humi_bar_, 116, 6);
+    lv_obj_set_pos(humi_bar_, 42, 204);
     lv_bar_set_range(humi_bar_, 0, 100);
     lv_bar_set_value(humi_bar_, 0, LV_ANIM_OFF);
     lv_obj_remove_flag(humi_bar_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_radius(humi_bar_, LV_RADIUS_CIRCLE, LV_PART_MAIN);
     lv_obj_set_style_radius(humi_bar_, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(humi_bar_, lv_color_hex(0x14261E), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(humi_bar_, lv_color_hex(0x1A1A1A), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(humi_bar_, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_bg_color(humi_bar_, lv_color_hex(COL_RAIN), LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(humi_bar_, LV_OPA_COVER, LV_PART_INDICATOR);
 
-    humi_label_ = make_label(root_, &lv_font_montserrat_20, lv_color_hex(COL_TEXT));
+    humi_label_ = make_label(root_, &rexyang_value24, lv_color_hex(COL_TEXT));
+    lv_obj_set_width(humi_label_, 60);
+    lv_obj_set_style_text_align(humi_label_, LV_TEXT_ALIGN_RIGHT, 0);
     lv_label_set_text(humi_label_, "--%");
-    lv_obj_set_pos(humi_label_, 140, 170);
+    lv_obj_align_to(humi_label_, humi_icon_, LV_ALIGN_LEFT_MID, 146, 0);
 
     // 首帧先藏起来，等下一次 Tick 处理显隐，避免启动阶段闪一下。
     lv_obj_add_flag(root_, LV_OBJ_FLAG_HIDDEN);
@@ -642,7 +631,7 @@ void WeatherScreen::CreateUi() {
 }
 
 void WeatherScreen::RefreshClock() {
-    if (hour_label_ == nullptr) {
+    if (time_label_ == nullptr) {
         return;
     }
     time_t now = time(nullptr);
@@ -652,37 +641,64 @@ void WeatherScreen::RefreshClock() {
 
     char buf[48];
     if (local_time.tm_year + 1900 < 2024) {
-        // 还没拿到服务器时间
-        if (strcmp(lv_label_get_text(hour_label_), "--") != 0) {
-            lv_label_set_text(hour_label_, "--");
-            lv_label_set_text(minute_label_, "--");
-            lv_label_set_text(second_label_, "--");
+        // 还没拿到服务器时间（时钟模式断 MQTT 期间靠这个标志判断要不要临时联网）
+        time_valid_ = false;
+        if (strcmp(lv_label_get_text(time_label_), "--:--") != 0) {
+            lv_label_set_text(time_label_, "--:--");
             lv_label_set_text(date_label_, "--月--日 ---");
+            last_hour_ = -1;
+            last_min_ = -1;
+            last_mday_ = -1;
         }
         return;
     }
+    time_valid_ = true;
 
-    snprintf(buf, sizeof(buf), "%02d", local_time.tm_hour);
-    if (strcmp(lv_label_get_text(hour_label_), buf) != 0) {
-        lv_label_set_text(hour_label_, buf);
+    // 分钟级：只在分钟变化时改文本，秒不动 -> 一天只重绘 1440 次
+    if (local_time.tm_hour != last_hour_ || local_time.tm_min != last_min_) {
+        last_hour_ = local_time.tm_hour;
+        last_min_ = local_time.tm_min;
+        snprintf(buf, sizeof(buf), "%02d:%02d", local_time.tm_hour, local_time.tm_min);
+        lv_label_set_text(time_label_, buf);
     }
-    snprintf(buf, sizeof(buf), "%02d", local_time.tm_min);
-    if (strcmp(lv_label_get_text(minute_label_), buf) != 0) {
-        lv_label_set_text(minute_label_, buf);
+
+    // 正在显示音量之类的临时提示时不抢日期行；提示结束后 date_dirty_ 会让日期重写
+    if (hint_until_ == 0 && (local_time.tm_mday != last_mday_ || date_dirty_)) {
+        last_mday_ = local_time.tm_mday;
+        date_dirty_ = false;
+        snprintf(buf, sizeof(buf), "%d月%d日 %s", local_time.tm_mon + 1, local_time.tm_mday,
+                 WeekdayName(local_time.tm_wday));
+        if (strcmp(lv_label_get_text(date_label_), buf) != 0) {
+            lv_label_set_text(date_label_, buf);
+        }
     }
-    snprintf(buf, sizeof(buf), "%02d", local_time.tm_sec);
-    if (strcmp(lv_label_get_text(second_label_), buf) != 0) {
-        lv_label_set_text(second_label_, buf);
+}
+
+void WeatherScreen::UpdateCityLine() {
+    if (city_label_ == nullptr) {
+        return;
     }
-    snprintf(buf, sizeof(buf), "%d月%d日 %s", local_time.tm_mon + 1, local_time.tm_mday,
-             WeekdayName(local_time.tm_wday));
-    if (strcmp(lv_label_get_text(date_label_), buf) != 0) {
-        lv_label_set_text(date_label_, buf);
+    std::string city;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        city = city_name_;
+    }
+
+    // 上区中间只放城市名（天气描述在上区右侧单独一行）
+    if (strcmp(lv_label_get_text(city_label_), city.c_str()) != 0) {
+        lv_label_set_text(city_label_, city.c_str());
+    }
+    const bool known = !city.empty();
+    if (known != city_known_) {
+        city_known_ = known;
+        if (root_ != nullptr) {
+            lv_obj_invalidate(root_);
+        }
     }
 }
 
 void WeatherScreen::RefreshWeatherLabels() {
-    if (status_label_ == nullptr) {
+    if (temp_label_ == nullptr) {
         return;
     }
 
@@ -691,17 +707,20 @@ void WeatherScreen::RefreshWeatherLabels() {
         std::lock_guard<std::mutex> lock(data_mutex_);
         snapshot = data_;
     }
+    // 天气描述现在单独占上区右侧
+    UpdateCityLine();
 
     if (!snapshot.valid) {
-        lv_label_set_text(status_label_, "正在获取中...");
         lv_label_set_text(temp_label_, "--°C");
         lv_label_set_text(humi_label_, "--%");
         lv_bar_set_value(temp_bar_, 0, LV_ANIM_OFF);
         lv_bar_set_value(humi_bar_, 0, LV_ANIM_OFF);
+        if (desc_label_ != nullptr) {
+            lv_label_set_text(desc_label_, "");
+        }
         return;
     }
 
-    lv_label_set_text(status_label_, snapshot.desc.c_str());
     lv_label_set_text_fmt(temp_label_, "%d°C", snapshot.temp_c);
     lv_label_set_text_fmt(humi_label_, "%d%%", snapshot.humidity);
 
@@ -715,8 +734,25 @@ void WeatherScreen::RefreshWeatherLabels() {
     lv_bar_set_value(temp_bar_, temp_value, LV_ANIM_OFF);
     lv_bar_set_value(humi_bar_, snapshot.humidity, LV_ANIM_OFF);
 
-    if (snapshot.icon_kind != icon_kind_) {
-        icon_kind_ = snapshot.icon_kind;
+    // 天气描述：颜色跟着天气走，让顶部右侧有个亮点
+    if (desc_label_ != nullptr) {
+        static const uint32_t kDescColor[] = {0xFFC94D, 0xBFC7CC, 0x9AA6AD, 0x7FD3FF, 0xDDF3FF, 0xA8B6B0, 0xC8A2FF};
+        int color_index = snapshot.icon_kind;
+        if (color_index < 0 || color_index > kIconThunder) {
+            color_index = kIconSunny;
+        }
+        lv_obj_set_style_text_color(desc_label_, lv_color_hex(kDescColor[color_index]), 0);
+        if (strcmp(lv_label_get_text(desc_label_), snapshot.desc.c_str()) != 0) {
+            lv_label_set_text(desc_label_, snapshot.desc.c_str());
+        }
+    }
+
+    int kind = snapshot.icon_kind;
+    if (kind < 0 || kind > kIconThunder) {
+        kind = kIconSunny;
+    }
+    if (kind != icon_kind_) {
+        icon_kind_ = kind;
         if (big_icon_ != nullptr) {
             lv_obj_invalidate(big_icon_);
         }
@@ -726,31 +762,17 @@ void WeatherScreen::RefreshWeatherLabels() {
 // ---------------- 绘制回调 ----------------
 
 void WeatherScreen::OnRootDraw(lv_event_t* e) {
+    auto* self = static_cast<WeatherScreen*>(lv_event_get_user_data(e));
+    if (self == nullptr || self->city_known_) {
+        return;
+    }
+    // 纯黑背景，不画任何装饰；城市还没定位到时只在顶部正中画一个定位针
     lv_layer_t* layer = lv_event_get_layer(e);
-    lv_obj_t* obj = lv_event_get_target_obj(e);
-    lv_area_t coords;
-    lv_obj_get_coords(obj, &coords);
-
-    lv_draw_line_dsc_t dsc;
-    lv_draw_line_dsc_init(&dsc);
-    dsc.color = lv_color_hex(COL_GRID);
-    dsc.width = 1;
-    dsc.opa = LV_OPA_COVER;
-
-    for (int x = 0; x < lv_area_get_width(&coords); x += 12) {
-        dsc.p1.x = coords.x1 + x;
-        dsc.p1.y = coords.y1;
-        dsc.p2.x = coords.x1 + x;
-        dsc.p2.y = coords.y2;
-        lv_draw_line(layer, &dsc);
-    }
-    for (int y = 0; y < lv_area_get_height(&coords); y += 12) {
-        dsc.p1.x = coords.x1;
-        dsc.p1.y = coords.y1 + y;
-        dsc.p2.x = coords.x2;
-        dsc.p2.y = coords.y1 + y;
-        lv_draw_line(layer, &dsc);
-    }
+    lv_color_t pin = lv_color_hex(COL_CITY);
+    FillCircle(layer, 120, 15, 5, pin);
+    FillCircle(layer, 120, 15, 2, lv_color_hex(COL_BG));
+    StrokeLine(layer, 116, 18, 120, 27, 2, pin);
+    StrokeLine(layer, 124, 18, 120, 27, 2, pin);
 }
 
 void WeatherScreen::OnBigIconDraw(lv_event_t* e) {
@@ -763,60 +785,6 @@ void WeatherScreen::OnBigIconDraw(lv_event_t* e) {
     int cy = (coords.y1 + coords.y2) / 2;
     DrawWeatherGlyph(layer, cx, cy, lv_area_get_width(&coords) / 2,
                      self != nullptr ? self->icon_kind_ : kIconSunny);
-}
-
-void WeatherScreen::OnAstronautDraw(lv_event_t* e) {
-    auto* self = static_cast<WeatherScreen*>(lv_event_get_user_data(e));
-    lv_layer_t* layer = lv_event_get_layer(e);
-    lv_obj_t* obj = lv_event_get_target_obj(e);
-    lv_area_t coords;
-    lv_obj_get_coords(obj, &coords);
-    int cx = (coords.x1 + coords.x2) / 2;
-    int cy = (coords.y1 + coords.y2) / 2;
-
-    // 整只太空人以中心为轴跟着动画一起旋，看起来像在飘着飞。
-    float tilt = (self != nullptr ? self->astronaut_tilt_ : 0) * 0.1f * kPi / 180.0f;
-    float cs = cosf(tilt);
-    float sn = sinf(tilt);
-    auto px = [&](int dx, int dy) { return cx + (int)lroundf(dx * cs - dy * sn); };
-    auto py = [&](int dx, int dy) { return cy + (int)lroundf(dx * sn + dy * cs); };
-    auto dot = [&](int dx, int dy, int r, lv_color_t color) {
-        FillCircle(layer, px(dx, dy), py(dx, dy), r, color);
-    };
-    auto seg = [&](int x1, int y1, int x2, int y2, int w, lv_color_t color) {
-        StrokeLine(layer, px(x1, y1), py(x1, y1), px(x2, y2), py(x2, y2), w, color);
-    };
-
-    lv_color_t suit = lv_color_hex(COL_SNOW);
-    lv_color_t pack = lv_color_hex(COL_CLOUD_DIM);
-    lv_color_t visor = lv_color_hex(0x14222E);
-
-    // 脚下喷的尾焰（飞行感）
-    dot(-1, 21, 3, lv_color_hex(COL_ACCENT));
-    dot(2, 25, 1, lv_color_hex(COL_ACCENT));
-
-    // 背包在身后
-    seg(-10, -3, -10, 8, 8, pack);
-
-    // 双腿 + 靴子
-    seg(-3, 7, -6, 15, 5, suit);
-    seg(2, 7, 5, 14, 5, suit);
-    dot(-6, 16, 2, pack);
-    dot(5, 15, 2, pack);
-
-    // 躯干
-    seg(0, -5, 0, 8, 13, suit);
-
-    // 手臂：左手后摆、右手上举，是飞行的姿势
-    seg(-4, -3, -11, 4, 4, suit);
-    seg(4, -3, 11, -8, 4, suit);
-    dot(-12, 5, 2, suit);
-    dot(12, -9, 2, suit);
-
-    // 头盔 + 面罩（面罩朝右上，高光一个小点）
-    FillCircle(layer, px(0, -14), py(0, -14), 9, suit);
-    FillCircle(layer, px(2, -14), py(2, -14), 6, visor);
-    FillCircle(layer, px(4, -17), py(4, -17), 1, lv_color_hex(COL_CLOUD));
 }
 
 void WeatherScreen::OnThermometerDraw(lv_event_t* e) {
@@ -847,20 +815,64 @@ void WeatherScreen::OnDropletDraw(lv_event_t* e) {
 
 void WeatherScreen::OnBatteryDraw(lv_event_t* e) {
     auto* self = static_cast<WeatherScreen*>(lv_event_get_user_data(e));
-    if (self == nullptr || !self->charging_) {
-        return;
-    }
     lv_layer_t* layer = lv_event_get_layer(e);
     lv_obj_t* obj = lv_event_get_target_obj(e);
     lv_area_t coords;
     lv_obj_get_coords(obj, &coords);
-    int cx = (coords.x1 + coords.x2) / 2;
-    int cy = (coords.y1 + coords.y2) / 2;
-    // 电池里压一个底色的小闪电，充电时才有。
-    lv_color_t color = lv_color_hex(COL_BG);
-    StrokeLine(layer, cx + 2, cy - 4, cx - 1, cy, 2, color);
-    StrokeLine(layer, cx - 1, cy, cx + 2, cy, 2, color);
-    StrokeLine(layer, cx + 2, cy, cx - 2, cy + 4, 2, color);
+
+    const int level = (self != nullptr) ? self->battery_level_ : -1;
+    const bool charging = (self != nullptr) && self->charging_;
+    // level = -2：USB 供电（可能已拔掉电池），不画电量格，只画闪电
+    const bool usb = (level == -2);
+    const lv_color_t edge = lv_color_hex((charging || usb) ? COL_SUN : (level >= 0 && level <= 20 ? 0xFF6B5B : COL_ACCENT));
+
+    // 外壳：20x12，全部画在对象内部，不会被裁掉
+    lv_draw_rect_dsc_t shell;
+    lv_draw_rect_dsc_init(&shell);
+    shell.bg_opa = LV_OPA_TRANSP;
+    shell.border_width = 1;
+    shell.border_color = edge;
+    shell.radius = 2;
+    lv_area_t body{coords.x1, coords.y1 + 1, coords.x1 + 19, coords.y1 + 12};
+    lv_draw_rect(layer, &shell, &body);
+
+    // 右侧正极凸块 3x5（以前缺的就是这个，看着像少了一块）
+    lv_draw_rect_dsc_t nub;
+    lv_draw_rect_dsc_init(&nub);
+    nub.bg_color = edge;
+    nub.bg_opa = LV_OPA_COVER;
+    nub.border_width = 0;
+    nub.radius = LV_RADIUS_CIRCLE;
+    lv_area_t nub_area{coords.x1 + 20, coords.y1 + 6, coords.x1 + 22, coords.y1 + 10};
+    lv_draw_rect(layer, &nub, &nub_area);
+
+    // 电量格：内宽 16px，满电刚好顶到内边
+    if (level > 0) {
+        int fill = 16 * level / 100;
+        if (fill < 2) {
+            fill = 2;
+        } else if (fill > 16) {
+            fill = 16;
+        }
+        lv_draw_rect_dsc_t bar;
+        lv_draw_rect_dsc_init(&bar);
+        bar.bg_color = lv_color_hex(level <= 20 ? 0xFF6B5B : COL_ACCENT);
+        bar.bg_opa = LV_OPA_COVER;
+        bar.border_width = 0;
+        bar.radius = 1;
+        lv_area_t fill_area{coords.x1 + 2, coords.y1 + 3, coords.x1 + 1 + fill, coords.y1 + 10};
+        lv_draw_rect(layer, &bar, &fill_area);
+    }
+
+    // 充电中：在格子上压一个底色闪电；USB 供电：直接画黄色闪电（没电池，没格子）
+    if (charging || usb) {
+        int cx = coords.x1 + 10;
+        int cy = coords.y1 + 7;
+        const lv_color_t bolt = lv_color_hex(usb ? COL_SUN : COL_BG);
+        StrokeLine(layer, cx + 1, cy - 4, cx - 2, cy, 2, bolt);
+        StrokeLine(layer, cx - 2, cy, cx + 1, cy, 2, bolt);
+        StrokeLine(layer, cx + 1, cy, cx - 2, cy + 4, 2, bolt);
+    }
 }
 
 // ---------------- 天气抓取 ----------------
@@ -1145,8 +1157,9 @@ void WeatherScreen::ResolveCity() {
         name = ChineseCityName(query);
     }
     if (query.empty()) {
-        // 完全不知道在哪（开机没网等），屏幕上先占位，抓取任务继续每轮重试。
-        name = "定位中...";
+        // 完全不知道在哪（开机没网等）：不写长占位文字（会溢出盖住整行），
+        // 屏幕上用定位图标代替，抓取任务继续每轮重试。
+        name.clear();
         ESP_LOGW(TAG, "city unresolved, retry later");
     }
 

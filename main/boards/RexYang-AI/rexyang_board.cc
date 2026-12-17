@@ -134,6 +134,8 @@ private:
             }
             codec->SetOutputVolume(volume);
             GetDisplay()->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume));
+            // 时钟桌面盖在聊天层上，通知看不见，直接在桌面上给个提示。
+            WeatherScreen::GetInstance().ShowHint("音量 " + std::to_string(volume));
         });
 
         volume_down_button_.OnClick([this]() {
@@ -149,6 +151,7 @@ private:
             }
             codec->SetOutputVolume(volume);
             GetDisplay()->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume));
+            WeatherScreen::GetInstance().ShowHint("音量 " + std::to_string(volume));
         });
     }
 
